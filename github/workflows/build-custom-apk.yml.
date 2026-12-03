@@ -1,0 +1,381 @@
+name: Build custom CleanYourTV APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      city:
+        description: Weather city (e.g. Jodhpur, India)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+      - name: Apply customization
+        env:
+          WEATHER_CITY: ${{ inputs.city }}
+        run: |
+          cat > /tmp/cleanyourtv_upgrade_smooth.py <<'PATCH_PYTHON'
+          #!/usr/bin/env python3
+          """Apply the custom header to a CleanYourTV checkout. Python 3, no dependencies."""
+          import argparse
+          from pathlib import Path
+          import re
+          import sys
+          import json
+          
+          JAVA = r'''package com.gathin.tvhome;
+          
+          import android.app.Activity;
+          import android.app.ActivityManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.LinearLayout;
+          import android.widget.RelativeLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+          import org.json.JSONObject;
+          
+          /** Optional custom header; network reads occur only while Home is resumed. */
+          final class ExtraHeader {
+              private static final String CITY = __CITY__;
+              private static final String COORDS = __COORDS__;
+              private final Activity host;
+              private final SharedPreferences prefs;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final TextView ram, ping, weather;
+              private ExecutorService network;
+              private int generation, pingVersion;
+              private boolean running, pingBusy, weatherBusy;
+              private long weatherNext;
+              private String weatherText = "";
+              private final Runnable tick = new Runnable() {
+                  @Override public void run() {
+                      if (!running) return;
+                      updateRam();
+                      requestPing();
+                      requestWeather();
+                      ui.postDelayed(this, 5000);
+                  }
+              };
+          
+              ExtraHeader(Activity host, TextView wifi, View.OnKeyListener keys, boolean rtl) {
+                  this.host = host;
+                  prefs = host.getSharedPreferences("extra_header", Activity.MODE_PRIVATE);
+                  LinearLayout bar = host.findViewById(R.id.topButtons);
+                  int at = bar.indexOfChild(wifi) + (rtl ? 0 : 1);
+                  ram = pill(bar, at, keys, "RAM");
+                  TextView cache = pill(bar, rtl ? at : at + 1, keys, "Cache");
+                  ping = pill(bar, rtl ? at : at + 2, keys, "Ping");
+                  cache.setContentDescription("Clean cache: open Android storage controls");
+                  ram.setOnClickListener(v -> {
+                      prefs.edit().putBoolean("ram", !ramEnabled()).apply();
+                      updateRam();
+                  });
+                  ping.setOnClickListener(v -> {
+                      prefs.edit().putBoolean("ping", !pingEnabled()).apply();
+                      pingVersion++;
+                      ping.setText(pingEnabled() ? "Ping ..." : "Ping off");
+                      requestPing();
+                  });
+                  cache.setOnClickListener(v -> openCache());
+                  // Preserve the upstream compact menu choice instead of forcing pills into it.
+                  if (wifi.getVisibility() != View.VISIBLE) {
+                      ram.setVisibility(View.GONE);
+                      cache.setVisibility(View.GONE);
+                      ping.setVisibility(View.GONE);
+                  }
+                  TextView stats = host.findViewById(R.id.stats);
+                  RelativeLayout header = (RelativeLayout) stats.getParent();
+                  weather = new TextView(host);
+                  weather.setTextSize(13);
+                  weather.setTextColor(0xffdddddd);
+                  weather.setSingleLine(true);
+                  weather.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                  weather.setMaxWidth(dp(280));
+                  weather.setFocusable(false);
+                  RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(-2, -2);
+                  lp.addRule(RelativeLayout.BELOW, R.id.stats);
+                  lp.addRule(RelativeLayout.ALIGN_START, R.id.leftBlock);
+                  lp.topMargin = dp(3);
+                  header.addView(weather, lp);
+                  weather.setText(CITY.isEmpty() ? "Weather: configure city" : CITY + " · loading weather");
+              }
+          
+              private int dp(int n) { return Math.round(n * host.getResources().getDisplayMetrics().density); }
+              private TextView pill(LinearLayout bar, int index, View.OnKeyListener keys, String label) {
+                  TextView view = (TextView) host.getLayoutInflater().inflate(R.layout.extra_header_pill, bar, false);
+                  view.setId(View.generateViewId());
+                  view.setText(label);
+                  view.setOnKeyListener(keys);
+                  bar.addView(view, index);
+                  return view;
+              }
+              private boolean ramEnabled() { return prefs.getBoolean("ram", true); }
+              private boolean pingEnabled() { return prefs.getBoolean("ping", false); }
+          
+              void start() {
+                  if (running) return;
+                  running = true;
+                  generation++;
+                  network = Executors.newFixedThreadPool(2);
+                  ping.setText(pingEnabled() ? "Ping ..." : "Ping off");
+                  tick.run();
+              }
+              void stop() {
+                  running = false;
+                  generation++;
+                  ui.removeCallbacks(tick);
+                  if (network != null) network.shutdownNow();
+                  network = null;
+                  pingBusy = weatherBusy = false;
+              }
+              private void updateRam() {
+                  if (!ramEnabled()) { ram.setText("RAM off"); return; }
+                  ActivityManager am = host.getSystemService(ActivityManager.class);
+                  ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+                  if (am == null) { ram.setText("RAM N/A"); return; }
+                  am.getMemoryInfo(info);
+                  if (info.totalMem <= 0) { ram.setText("RAM N/A"); return; }
+                  long used = Math.max(0, info.totalMem - info.availMem);
+                  int percent = (int) Math.round(100.0 * used / info.totalMem);
+                  ram.setText("RAM " + percent + "%");
+                  ram.setContentDescription(String.format(Locale.getDefault(), "RAM %d%%, %d of %d MiB used. Press OK to toggle.",
+                          percent, used / 1048576, info.totalMem / 1048576));
+                  ram.setOnLongClickListener(v -> {
+                      Toast.makeText(host, ram.getContentDescription(), Toast.LENGTH_LONG).show(); return true;
+                  });
+              }
+              private void openCache() {
+                  // Android owns other apps' caches. Ask its UI, never erase application data.
+                  String[] actions = {"android.os.storage.action.CLEAR_APP_CACHE",
+                          Settings.ACTION_INTERNAL_STORAGE_SETTINGS, Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS};
+                  for (String action : actions) {
+                      try { host.startActivity(new Intent(action)); return; }
+                      catch (RuntimeException ignored) { }
+                  }
+                  Toast.makeText(host, "Cache controls not available on this TV", Toast.LENGTH_LONG).show();
+              }
+              private void requestPing() {
+                  if (!running || !pingEnabled() || pingBusy || ping.getVisibility() != View.VISIBLE) return;
+                  pingBusy = true;
+                  final int session = generation, version = pingVersion;
+                  network.execute(() -> {
+                      String result = readPing();
+                      ui.post(() -> {
+                          if (!running || generation != session) return;
+                          pingBusy = false;
+                          if (version == pingVersion && pingEnabled()) ping.setText(result);
+                      });
+                  });
+              }
+              private static String readPing() {
+                  Process p = null;
+                  try {
+                      p = new ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "2", "1.1.1.1")
+                              .redirectErrorStream(true).start();
+                      if (!p.waitFor(3, TimeUnit.SECONDS)) return "Ping —";
+                      String output = read(p.getInputStream(), 8192);
+                      Matcher m = Pattern.compile("time[=<]([0-9.]+)").matcher(output);
+                      if (p.exitValue() == 0 && m.find())
+                          return "Ping " + Math.round(Double.parseDouble(m.group(1))) + "ms";
+                  } catch (Exception ignored) { }
+                  finally { if (p != null) p.destroy(); }
+                  return "Ping —";
+              }
+              private void requestWeather() {
+                  if (CITY.isEmpty() || !running || weatherBusy || SystemClock.elapsedRealtime() < weatherNext) return;
+                  weatherBusy = true;
+                  final int session = generation;
+                  network.execute(() -> {
+                      String result = null;
+                      try { result = fetchWeather(); } catch (Exception ignored) { }
+                      final String line = result;
+                      ui.post(() -> {
+                          if (!running || generation != session) return;
+                          weatherBusy = false;
+                          weatherNext = SystemClock.elapsedRealtime() + (line == null ? 300000L : 1800000L);
+                          if (line != null) { weatherText = line; weather.setText(line); }
+                          else weather.setText(weatherText.isEmpty() ? CITY + " · weather unavailable" : weatherText + " · stale");
+                      });
+                  });
+              }
+              private static String fetchWeather() throws Exception {
+                  double lat, lon;
+                  if (!COORDS.isEmpty()) {
+                      String[] pair = COORDS.split(",");
+                      lat = Double.parseDouble(pair[0]); lon = Double.parseDouble(pair[1]);
+                  } else {
+                      JSONObject geo = get("https://geocoding-api.open-meteo.com/v1/search?count=1&name="
+                              + URLEncoder.encode(CITY, "UTF-8"));
+                      JSONObject place = geo.getJSONArray("results").getJSONObject(0);
+                      lat = place.getDouble("latitude"); lon = place.getDouble("longitude");
+                  }
+                  JSONObject current = get("https://api.open-meteo.com/v1/forecast?latitude=" + lat
+                          + "&longitude=" + lon + "&current=temperature_2m,weather_code").getJSONObject("current");
+                  return CITY + " · " + Math.round(current.getDouble("temperature_2m")) + "°C · "
+                          + condition(current.getInt("weather_code"));
+              }
+              private static String condition(int n) {
+                  if (n == 0) return "Clear";
+                  if (n <= 2) return "Partly cloudy";
+                  if (n == 3) return "Cloudy";
+                  if (n <= 48) return "Fog";
+                  if (n <= 57) return "Drizzle";
+                  if (n >= 71 && n <= 77 || n >= 85 && n <= 86) return "Snow";
+                  if (n >= 95) return "Thunderstorm";
+                  return "Rain";
+              }
+              private static JSONObject get(String url) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(5000); c.setReadTimeout(5000);
+                  try (InputStream in = c.getInputStream()) { return new JSONObject(read(in, 65536)); }
+                  finally { c.disconnect(); }
+              }
+              private static String read(InputStream in, int max) throws Exception {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[2048];
+                  int n;
+                  while ((n = in.read(buf)) != -1) {
+                      if (out.size() + n > max) throw new java.io.IOException("response too large");
+                      out.write(buf, 0, n);
+                  }
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8);
+              }
+          }
+          '''
+          PILL = '''<?xml version="1.0" encoding="utf-8"?>
+          <TextView xmlns:android="http://schemas.android.com/apk/res/android"
+              style="@style/TopButton"
+              android:layout_width="76dp"
+              android:layout_marginStart="4dp"
+              android:paddingStart="3dp"
+              android:paddingEnd="3dp"
+              android:singleLine="true"
+              android:textSize="11sp"
+              android:ellipsize="end"
+              android:nextFocusDown="@id/grid" />
+          '''
+          
+          def once(text, old, new):
+              if text.count(old) != 1:
+                  raise ValueError('Expected exactly one source anchor: ' + old)
+              return text.replace(old, new, 1)
+          
+          def smooth_zoom(source):
+              def replace(old, new, count=1):
+                  nonlocal source
+                  if source.count(old) != count:
+                      raise ValueError('Unexpected source version; expected anchor: ' + old)
+                  source = source.replace(old, new)
+          
+              if 'static final float FOCUS_SCALE = 1.10f;' in source:
+                  replace('static final float FOCUS_SCALE = 1.10f;', 'static final float FOCUS_SCALE = 1.22f;')
+              elif source.count('static final float FOCUS_SCALE = 1.22f;') != 1:
+                  raise ValueError('Unknown focus scale')
+              old = '!animations ? 1f : advancedEffects ? 1.12f : 1.10f'
+              if old in source:
+                  replace(old, '!animations ? 1f : FOCUS_SCALE', 2)
+              elif source.count('!animations ? 1f : FOCUS_SCALE') != 2:
+                  raise ValueError('Unknown focus scale expressions')
+              timing = '.setDuration(advancedEffects ? (focused ? 220 : 170) : (focused ? 260 : 180))'
+              curve = '''.setInterpolator(focused && !overshoot ? new DecelerateInterpolator(1.5f)
+                                              : new OvershootInterpolator(focused ? (advancedEffects ? 0.7f : 1.6f) : 0f))'''
+              if timing in source:
+                  replace(timing, '.setDuration(focused ? 250 : 190)')
+                  replace(curve, '.setInterpolator(new DecelerateInterpolator(1.5f))')
+                  # The existing focus listener cancels the previous animator and starts
+                  # from the current transform, so fast D-pad changes do not reset scale.
+                  # Keep the original reduced-motion branch and animations-off setting.
+              elif source.count('.setDuration(focused ? 250 : 190)') != 1 or curve in source:
+                  raise ValueError('Unknown animation implementation')
+              return source
+          
+          
+          def main():
+              ap = argparse.ArgumentParser(description=__doc__)
+              ap.add_argument('repo', type=Path, help='Root of cloned repository')
+              ap.add_argument('--city', default='', help='Weather city; no automatic location detection')
+              ap.add_argument('--lat', type=float)
+              ap.add_argument('--lon', type=float)
+              ap.add_argument('--dry-run', action='store_true')
+              a = ap.parse_args()
+              if (a.lat is None) != (a.lon is None) or (a.lat is not None and not (-90 <= a.lat <= 90 and -180 <= a.lon <= 180)):
+                  ap.error('Supply valid --lat and --lon together')
+              if a.lat is not None and not a.city:
+                  ap.error('Provide --city as display label with coordinates')
+              base = a.repo / 'launcher/app/src/main'
+              pkg = base / 'java/com/gathin/tvhome'
+              paths = [pkg/'MainActivity.java', pkg/'AppAdapter.java', base/'AndroidManifest.xml']
+              m, ad, manifest = (p.read_text(encoding='utf-8') for p in paths)
+              if 'private ExtraHeader extraHeader;' in m:
+                  raise ValueError('Patch already applied. Restore original files before rerunning.')
+              m = once(m, 'public class MainActivity extends Activity implements AppAdapter.TileListener {',
+                       'public class MainActivity extends Activity implements AppAdapter.TileListener {\n    private ExtraHeader extraHeader;')
+              m = once(m, 'btnWifi.setOnKeyListener(pillKeys);',
+                       'btnWifi.setOnKeyListener(pillKeys);\n        extraHeader = new ExtraHeader(this, btnWifi, pillKeys, rtlMenuBar);')
+              m = once(m, 'if (showStats) startStats();', 'if (showStats) startStats();\n        if (extraHeader != null) extraHeader.start();')
+              m = once(m, 'super.onPause();', 'super.onPause();\n        if (extraHeader != null) extraHeader.stop();')
+              ad = smooth_zoom(ad)
+              if 'android.permission.INTERNET' not in manifest:
+                  anchor = '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />'
+                  manifest = once(manifest, anchor, anchor+'\n    <uses-permission android:name="android.permission.INTERNET" />')
+              generated = [pkg/'ExtraHeader.java', base/'res/layout/extra_header_pill.xml']
+              if any(p.exists() for p in generated): raise ValueError('Generated file already exists; no files written.')
+              coords = '' if a.lat is None else f'{a.lat},{a.lon}'
+              java = JAVA.replace('__COORDS__', json.dumps(coords)).replace('__CITY__', json.dumps(a.city, ensure_ascii=False))
+              changes = dict(zip(paths+generated, [m, ad, manifest, java, PILL]))
+              for path in changes: print(('Would update ' if a.dry_run else 'Update ') + str(path))
+              if a.dry_run: return
+              for path, content in changes.items(): path.write_text(content, encoding='utf-8')
+              print('Done. Review with git diff and build in launcher/. New files are untracked.')
+          
+          if __name__ == '__main__':
+              try: main()
+              except (OSError, ValueError) as e:
+                  sys.exit(str(e))
+          PATCH_PYTHON
+          python3 /tmp/cleanyourtv_upgrade_smooth.py . --city "$WEATHER_CITY" --dry-run
+          python3 /tmp/cleanyourtv_upgrade_smooth.py . --city "$WEATHER_CITY"
+      - name: Compile signed release APK
+        working-directory: launcher
+        run: bash gradlew --no-daemon assembleRelease
+      - name: Verify APK signature
+        run: |
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose launcher/app/build/outputs/apk/release/app-release.apk
+          cp launcher/app/build/outputs/apk/release/app-release.apk CleanYourTV-Custom.apk
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CleanYourTV-Custom
+          path: CleanYourTV-Custom.apk
+          if-no-files-found: error
